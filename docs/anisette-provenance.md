@@ -130,24 +130,45 @@ Microsoft Store package of iCloud for Windows, downloaded anonymously (no
 account) through the Store's delivery service:
 
     product   9PKTQ5699M62 (iCloud for Windows, Apple Inc.)
+    package   AppleInc.iCloud_15.11.50.0_x64__nzyj5cx40ttqa  (359 MB)
+    sha256    65336cb25cb7c5a2f2b5528b3d1c66abb005935743b79e62a77bba4265f0dc4b
+    sha1      LelZ3lLBeMeDHJoPwsyNJ5isGT8=  (as the Store lists it)
     package   AppleInc.iCloud_15.10.39.0_x64__nzyj5cx40ttqa  (337 MB)
     sha256    bdca7b5b8b2819d758cd7ba4ea25bd87b7cca1ae7dc25627e6cd02248d8d38ca
     sha1      P1Kpw7IV6KPQTx4bY13iRTC5uyA=  (as the Store lists it)
-    member    iCloud/CoreADI64.dll
+    member    iCloud/CoreADI64.dll (the same file in both packages)
     sha256    687133100a588c9da6e12d14b0a7a40be6c0870bd93cac9486866576f83298b0
-    version   iCloud for Windows 15.10.0.39
+    version   iCloud for Windows 15.10.0.39 (its own version resource, in both)
+
+Two packages are pinned because the Store keeps an older iCloud only for a while
+after Apple ships a new one, and during the rollout its servers disagree: on
+2026-12-03 each sync listed one of 15.10.39 and 15.11.50 but never both, so a
+fetch pinned to 15.10.39 alone failed most of the time. The fetcher takes the
+newest pinned package a sync lists, and retries the sync up to six times before
+giving up. A version that is not pinned is never taken.
 
 The Store hands out a download URL that expires within hours, so the URL is not
 pinned: it is asked for on each fetch. What is pinned, in `anisette/coreadi.sha256`,
 is what it serves. The fetcher picks the package by its moniker and by the SHA-1
 the Store lists for it, downloads it, and refuses it unless its SHA-256 matches;
 then it refuses the DLL inside unless that matches too. Only then is the DLL
-written to the volume. The other 335 MB are deleted.
+written to the volume. The rest of the package is deleted.
 
 Nothing from the Store is trusted before its digest is checked, so the fetch is bounded first:
 each catalog and delivery-service reply is refused past 8 MiB, the package past 400 MiB
 (by its `Content-Length` and by the running total, whichever trips first), and the whole fetch
 stops after 30 minutes. A refused fetch installs nothing.
+
+The 30 minutes are end to end, not per read. A timer (`SIGALRM`) stops the fetch
+wherever it is blocked, so a server that drips a byte at a time, or sends headers
+that never finish, cannot hold first-run setup open; each socket read has its own
+timeout as well, and the read loops check the clock after every read.
+`entrypoint.sh` runs the fetcher under `timeout -k 10 1860`, which kills it a
+minute after the deadline if even the timer could not fire (a stuck DNS lookup),
+and the next fetch clears the staging directory a killed one left behind.
+Redirects are refused, at every request: nothing in the Store's protocol
+redirects, and urllib's default handler would read each intermediate body whole,
+outside the caps. A redirect stops the fetch with its body unread.
 
 The Store's delivery host chains to Microsoft Root Certificate Authority 2011,
 which most Linux CA bundles leave out, so that one root
@@ -162,13 +183,15 @@ and is writable, so an earlier start having written it is not evidence. The gate
 the digests and the CA file are root-owned and read-only in the image, and the
 server runs as an unprivileged user.
 
-### When the Store stops offering 15.10.39
+### When the Store stops offering the pinned packages
 
-The fetch then fails with "the Store no longer offers …" and nothing is
-installed. A DLL already in the volume keeps working. To move to a newer iCloud,
-record the new package's moniker, SHA-1 and SHA-256 and the new DLL's SHA-256 in
-`fetch-coreadi.py` and `coreadi.sha256`, check that `library-coreadi` still loads
-it, and release that as a reviewed change.
+The fetch then fails with "the Store offers none of …", naming what it does
+list, and nothing is installed. A DLL already in the volume keeps working. To
+move to a newer iCloud, add the new package's moniker and SHA-1 to `PACKAGES` in
+`fetch-coreadi.py` and its SHA-256 to `coreadi.sha256`. If its `CoreADI64.dll`
+differs, record the new DLL's SHA-256 too (the gate then needs to accept both, or
+existing volumes stop starting), check that the loader still provisions with it,
+and release that as a reviewed change.
 
 ## Summary of what is and is not authenticated
 

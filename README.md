@@ -118,7 +118,7 @@ one command for you to run with sudo:
 
 <!-- pinned: tools/gen-sha256sums.sh keeps the hash below equal to sha256(SHA256SUMS) -->
 ```sh
-sudo sh -c 'set -eu; h=$(getent passwd "${SUDO_USER:?run this with sudo}" | cut -d: -f6); s=$(mktemp -d /root/pear-stage.XXXXXX); trap "rm -rf \"$s\"" EXIT; cp -rT --no-preserve=all "$h/.cache/pear-passwords/stage" "$s"; cd "$s"; echo "eb3578aa5d3a44e8c559e6cc6b7765a9848252b85797bf3f7c58705c37af2cd5  SHA256SUMS" | sha256sum -c --strict --quiet; sha256sum -c --strict --quiet SHA256SUMS; sh ./system/install-root.sh "$s"'
+sudo sh -c 'set -eu; h=$(getent passwd "${SUDO_USER:?run this with sudo}" | cut -d: -f6); s=$(mktemp -d /root/pear-stage.XXXXXX); trap "rm -rf \"$s\"" EXIT; cp -rT --no-preserve=all "$h/.cache/pear-passwords/stage" "$s"; cd "$s"; echo "479c3c0088254dfde08f82c8929255560c74d176d7936826b489b1f447f2f6a1  SHA256SUMS" | sha256sum -c --strict --quiet; sha256sum -c --strict --quiet SHA256SUMS; sh ./system/install-root.sh "$s"'
 ```
 
 The command copies the stage into a fresh directory only root can write, checks that its
@@ -158,7 +158,7 @@ handed out. It never runs pacman; it needs `gcc` to compile `pear-exec`.
 
 Requires `python3`, `podman`, `quickshell`, `gcc` and Omarchy's shell; scanning a QR code also
 uses `grim`, `slurp` and `zbar` (Omarchy has them). The sign-in helper's first start downloads
-iCloud for Windows from the Microsoft Store (337 MB) to take one Apple DLL out of it. After
+iCloud for Windows from the Microsoft Store (about 350 MB) to take one Apple DLL out of it. After
 `omarchy plugin update`, run `./install.sh` again and then the command it prints. The same
 command upgrades in place and never touches your vault. A Python minor upgrade (3.14 to 3.15)
 makes the service stop with a message in the window: re-run the same two steps.

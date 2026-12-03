@@ -571,7 +571,8 @@ class AnisetteProvenanceTest(unittest.TestCase):
     def test_the_provenance_document_states_where_the_dll_comes_from(self):
         doc = self._read("docs", "anisette-provenance.md")
         for needed in ("Microsoft Store", "CoreADI64.dll", "coreadi.sha256",
-                       "AppleInc.iCloud_15.10.39.0_x64__nzyj5cx40ttqa", "MPL"):
+                       "AppleInc.iCloud_15.10.39.0_x64__nzyj5cx40ttqa",
+                       "AppleInc.iCloud_15.11.50.0_x64__nzyj5cx40ttqa", "MPL"):
             self.assertIn(needed, doc, f"the provenance doc no longer mentions {needed}")
         # and must not oversell: the download URL is not pinned, only what it serves
         self.assertRegex(doc, r"(?i)url .{0,40}(expires|not pinned)",
@@ -813,15 +814,16 @@ class AnisetteProvenanceTest(unittest.TestCase):
             z.writestr(fetch.MEMBER, member_bytes)
         package = buf.getvalue()
         sha1 = base64.b64encode(hashlib.sha1(package).digest()).decode()
-        fetch.PACKAGE_SHA1_B64 = sha1
-        pinned = {fetch.PACKAGE_NAME: hashlib.sha256(package).hexdigest()
+        moniker = "AppleInc.iCloud_1.0.0.0_x64__publisher"
+        fetch.PACKAGES = {moniker: sha1}
+        pinned = {fetch.package_name(moniker): hashlib.sha256(package).hexdigest()
                   if package_digest_ok else "0" * 64,
                   fetch.DLL_NAME: hashlib.sha256(b"REAL-DLL").hexdigest()}
         fetch.digests = lambda: pinned
         fetch.category_id = lambda: "category"
         fetch.cookie = lambda: "cookie"
-        fetch.update_identity = lambda cookie, category: ("update", "1")
-        fetch.package_url = lambda update, revision: "http://tlu.dl.delivery.mp.microsoft.com/x"
+        fetch.update_identity = lambda cookie, category: (moniker, "update", "1")
+        fetch.package_url = lambda update, revision, sha1: "http://tlu.dl.delivery.mp.microsoft.com/x"
 
         def download(url, path):
             with open(path, "wb") as fh:
@@ -855,6 +857,40 @@ class AnisetteProvenanceTest(unittest.TestCase):
         code, files = self._run_fetch(b"TAMPERED")
         self.assertNotEqual(0, code)
         self.assertEqual([], files, "a DLL that does not match was installed")
+
+    def test_the_fetch_takes_the_newest_pinned_package_the_store_lists(self):
+        fetch = self._fetcher()
+        fetch.pause = lambda s: None
+        old, new = list(fetch.PACKAGES)[::-1]
+        both = {old: ("u-old", "1"), new: ("u-new", "2"), "AppleInc.iCloud_99.0.0.0_x64__x": ("u", "9")}
+        fetch.sync = lambda c, k: both
+        self.assertEqual((new, "u-new", "2"), fetch.update_identity("c", "k"))
+        fetch.sync = lambda c, k: {old: ("u-old", "1")}
+        self.assertEqual((old, "u-old", "1"), fetch.update_identity("c", "k"))
+
+    def test_a_sync_without_a_pinned_package_is_retried_then_refused(self):
+        """During a rollout the Store's servers disagree; an unpinned version is never taken."""
+        fetch = self._fetcher()
+        fetch.pause = lambda s: None
+        old = list(fetch.PACKAGES)[-1]
+        answers = [{}, {"AppleInc.iCloud_99.0.0.0_x64__x": ("u", "9")}, {old: ("u-old", "1")}]
+        fetch.sync = lambda c, k: answers.pop(0)
+        self.assertEqual((old, "u-old", "1"), fetch.update_identity("c", "k"))
+        calls = []
+        fetch.sync = lambda c, k: calls.append(1) or {"AppleInc.iCloud_99.0.0.0_x64__x": ("u", "9")}
+        err = self._expect_die(fetch.update_identity, "c", "k")
+        self.assertEqual(fetch.SYNC_TRIES, len(calls))
+        self.assertIn("offers none of", err)
+        self.assertIn("99.0.0.0", err)
+
+    def test_every_pinned_package_has_its_digest_recorded(self):
+        fetch = self._fetcher()
+        recorded = fetch.digests()
+        for moniker, sha1 in fetch.PACKAGES.items():
+            self.assertRegex(recorded.get(fetch.package_name(moniker), ""), r"^[0-9a-f]{64}$", moniker)
+            self.assertEqual(28, len(sha1), moniker)
+        self.assertEqual(len(fetch.PACKAGES) + 1, len(recorded),
+                         "coreadi.sha256 lists a package fetch-coreadi.py does not pin")
 
     def _serve(self, body: bytes, length=None, chunked_delay=0.0):
         import http.server
@@ -917,6 +953,167 @@ class AnisetteProvenanceTest(unittest.TestCase):
         url = self._serve(b"p" * (1 << 21), chunked_delay=0.1)
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIn("longer than", self._expect_die(fetch.download, url, os.path.join(tmp, "p")))
+
+    # --- attacks on the fetch's bounds: drip, stall, redirect chains, oversize bodies ----
+
+    def _raw_server(self, respond):
+        """A TCP server whose handler gets the connection and writes whatever it likes; it
+        returns how many body bytes it managed to send, so a test can tell what the client took."""
+        import socket
+        import threading
+        sent = []
+        lsock = socket.socket()
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(8)
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = lsock.accept()
+                except OSError:
+                    return
+                def one(conn=conn):
+                    conn.settimeout(30)
+                    try:
+                        conn.recv(65536)
+                        sent.append(respond(conn))
+                    except OSError:
+                        pass
+                    finally:
+                        conn.close()
+                threading.Thread(target=one, daemon=True).start()
+        threading.Thread(target=serve, daemon=True).start()
+        self.addCleanup(lsock.close)
+        return f"http://127.0.0.1:{lsock.getsockname()[1]}/", sent
+
+    def _timed_die(self, fn, *args):
+        import time as _time
+        t = _time.monotonic()
+        err = self._expect_die(fn, *args)
+        return err, _time.monotonic() - t
+
+    def _arm(self, fetch, seconds):
+        import signal as _signal
+        import time as _time
+        fetch.DEADLINE = _time.monotonic() + seconds
+        old = _signal.getsignal(_signal.SIGALRM)
+        fetch.arm_deadline()
+        self.addCleanup(_signal.signal, _signal.SIGALRM, old)
+        self.addCleanup(_signal.setitimer, _signal.ITIMER_REAL, 0)
+
+    @staticmethod
+    def _drip(conn, head=b"HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\n\r\n"):
+        import time as _time
+        conn.sendall(head)
+        for _ in range(200):  # 10 s, then close: an unbounded fetch fails instead of hanging
+            conn.sendall(b"x")
+            _time.sleep(0.05)
+
+    def test_a_dripped_reply_cannot_outlast_the_deadline(self):
+        """One byte every 50 ms never trips a 60 s socket timeout; the deadline has to."""
+        fetch = self._fetcher()
+        url, _ = self._raw_server(self._drip)
+        fetch.DEADLINE = __import__("time").monotonic() + 1
+        err, took = self._timed_die(fetch.request, url)
+        self.assertIn("longer than", err)
+        self.assertLess(took, 3)
+        fetch.DEADLINE = __import__("time").monotonic() + 1
+        with tempfile.TemporaryDirectory() as tmp:
+            err, took = self._timed_die(fetch.download, url, os.path.join(tmp, "p"))
+        self.assertIn("longer than", err)
+        self.assertLess(took, 3)
+
+    def test_dripped_headers_and_a_silent_server_hit_the_timer(self):
+        """Headers dripped a byte at a time, or a server that sends nothing at all: the reads
+        never return to the loop, so only the end-to-end timer can stop them."""
+        import time as _time
+
+        def drip_headers(conn):
+            for b in b"HTTP/1.1 200 OK\r\nX-Slow: " + b"y" * 200:
+                conn.sendall(bytes([b]))
+                _time.sleep(0.05)
+
+        def silent(conn):
+            _time.sleep(10)
+
+        for respond in (drip_headers, silent):
+            fetch = self._fetcher()
+            url, _ = self._raw_server(respond)
+            self._arm(fetch, 1)
+            err, took = self._timed_die(fetch.request, url)
+            self.assertIn("longer than", err, respond.__name__)
+            self.assertLess(took, 3, respond.__name__)
+
+    def test_a_redirect_is_refused_with_its_body_unread(self):
+        """urllib's default handler reads each intermediate body whole. The fetch refuses the
+        first redirect and never reads its body, however large."""
+        def redirect(conn):
+            conn.sendall(b"HTTP/1.1 302 Found\r\nLocation: /next\r\n"
+                         b"Content-Length: 1000000000\r\n\r\n")
+            n = 0
+            try:
+                while n < 64 << 20:
+                    conn.sendall(b"z" * 65536)
+                    n += 65536
+            except OSError:
+                pass
+            return n
+
+        fetch = self._fetcher()
+        fetch.MAX_REPLY = 1000
+        url, sent = self._raw_server(redirect)
+        err, took = self._timed_die(fetch.request, url)
+        self.assertIn("redirected", err)
+        with tempfile.TemporaryDirectory() as tmp:
+            err2, _ = self._timed_die(fetch.download, url, os.path.join(tmp, "p"))
+        self.assertIn("redirected", err2)
+        __import__("time").sleep(0.5)
+        self.assertEqual(2, len(sent))
+        # What left the server is only what the kernel's socket buffers held, never the body.
+        self.assertTrue(all(n < (8 << 20) for n in sent), sent)
+
+    def test_an_oversized_reply_without_a_length_is_refused(self):
+        def flood(conn):
+            conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            n = 0
+            try:
+                while True:
+                    conn.sendall(b"o" * 65536)
+                    n += 65536
+            except OSError:
+                return n
+
+        fetch = self._fetcher()
+        fetch.MAX_REPLY = 100_000
+        url, sent = self._raw_server(flood)
+        self.assertIn("larger than", self._expect_die(fetch.request, url))
+
+    def test_the_fetch_arms_the_timer_and_runs_under_timeout(self):
+        body = self._read("anisette", "fetch-coreadi.py")
+        main = body[body.index("def main("):]
+        self.assertLess(main.index("arm_deadline()"), main.index("cookie()"))
+        self.assertIn("signal.setitimer(signal.ITIMER_REAL, 0)", main)
+        self.assertIn('timeout -k 10 1860 python3 -I /opt/pear/fetch-coreadi.py "$DLLDIR"',
+                      self._read("anisette", "entrypoint.sh"))
+        self.assertNotIn("urlopen", body)
+
+    def test_a_killed_fetch_leaves_no_staging_behind(self):
+        fetch = self._fetcher()
+        with tempfile.TemporaryDirectory() as out:
+            os.mkdir(os.path.join(out, fetch.STAGING + "abc"))
+            with open(os.path.join(out, fetch.STAGING + "abc", "pkg"), "wb") as fh:
+                fh.write(b"partial")
+            fetch.digests = lambda: (_ for _ in ()).throw(SystemExit(7))
+            argv = sys.argv
+            try:
+                sys.argv = ["fetch-coreadi.py", out]
+                with self.assertRaises(SystemExit):
+                    fetch.main()
+            finally:
+                sys.argv = argv
+                import signal as _signal
+                _signal.setitimer(_signal.ITIMER_REAL, 0)
+            self.assertEqual([], os.listdir(out))
 
     def test_the_store_host_trusts_only_microsofts_root(self):
         body = self._read("anisette", "fetch-coreadi.py")

@@ -6,5 +6,10 @@
 # (iCloud for Windows 15.10.39, x64; Store product 9PKTQ5699M62), downloaded anonymously through
 # Microsoft's Store delivery service. The package's FE3 SHA-1 digest is P1Kpw7IV6KPQTx4bY13iRTC5uyA=.
 # The DLL's own version resource says iCloud for Windows 15.10.0.39. See docs/anisette-provenance.md.
+#
+# Added 2026-12-03: AppleInc.iCloud_15.11.50.0_x64__nzyj5cx40ttqa (iCloud for Windows 15.11.50, x64),
+# FE3 SHA-1 LelZ3lLBeMeDHJoPwsyNJ5isGT8=, 359,315,973 bytes. Its iCloud/CoreADI64.dll is
+# byte-identical to 15.10.39's, so the DLL line below is unchanged.
+65336cb25cb7c5a2f2b5528b3d1c66abb005935743b79e62a77bba4265f0dc4b  AppleInc.iCloud_15.11.50.0_x64.msix
 bdca7b5b8b2819d758cd7ba4ea25bd87b7cca1ae7dc25627e6cd02248d8d38ca  AppleInc.iCloud_15.10.39.0_x64.msix
 687133100a588c9da6e12d14b0a7a40be6c0870bd93cac9486866576f83298b0  CoreADI64.dll

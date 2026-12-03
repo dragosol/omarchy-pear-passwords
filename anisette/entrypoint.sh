@@ -23,7 +23,8 @@ mkdir -p -m 0700 "$XDG_RUNTIME_DIR"
 
 mkdir -p "$DLLDIR"
 if [ ! -f "$DLLDIR/CoreADI64.dll" ]; then
-    python3 -I /opt/pear/fetch-coreadi.py "$DLLDIR"
+    # The fetcher stops itself at 30 minutes; timeout(1) kills it a minute later if it could not.
+    timeout -k 10 1860 python3 -I /opt/pear/fetch-coreadi.py "$DLLDIR"
 fi
 want="$(sed -n 's/^\([0-9a-f]\{64\}\)  CoreADI64\.dll$/\1/p' "$DIGESTS")"
 if [ "$(sha256sum "$DLLDIR/CoreADI64.dll" | cut -d' ' -f1)" != "$want" ]; then

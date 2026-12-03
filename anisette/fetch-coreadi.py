@@ -8,7 +8,11 @@ of the product's category, then a short-lived download URL per file. No account 
 URL expires within hours, so it is asked for on each fetch; what is pinned is the package itself:
 its moniker, the SHA-1 digest the service lists for it, and the SHA-256 of the package and of the
 one DLL taken from it (coreadi.sha256). Anything else is refused before it is written to
-OUTPUT_DIR. Only CoreADI64.dll is kept; the rest of the 337 MB package is deleted.
+OUTPUT_DIR. Only CoreADI64.dll is kept; the rest of the package (about 350 MB) is deleted.
+
+More than one package is pinned, because the Store keeps offering an older iCloud only for a
+while after Apple ships a new one, and during a rollout its servers disagree about which versions
+they list. Every pinned package carries the same DLL, so which one is fetched changes nothing.
 
 Standard library only. The Store's FE3 host chains to Microsoft Root Certificate Authority 2011,
 which most Linux CA bundles leave out, so that one root (microsoft-root-ca-2011.pem) is the only
@@ -20,6 +24,8 @@ import base64
 import hashlib
 import json
 import os
+import shutil
+import signal
 import ssl
 import sys
 import tempfile
@@ -31,11 +37,17 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PRODUCT_ID = "9PKTQ5699M62"
-MONIKER = "AppleInc.iCloud_15.10.39.0_x64__nzyj5cx40ttqa"
-PACKAGE_SHA1_B64 = "P1Kpw7IV6KPQTx4bY13iRTC5uyA="
+# Package moniker -> the SHA-1 the Store lists for it, newest first. Each package's SHA-256 is in
+# coreadi.sha256 under package_name(moniker).
+PACKAGES = {
+    "AppleInc.iCloud_15.11.50.0_x64__nzyj5cx40ttqa": "LelZ3lLBeMeDHJoPwsyNJ5isGT8=",
+    "AppleInc.iCloud_15.10.39.0_x64__nzyj5cx40ttqa": "P1Kpw7IV6KPQTx4bY13iRTC5uyA=",
+}
+SYNC_TRIES = 6
+pause = time.sleep
 MEMBER = "iCloud/CoreADI64.dll"
-PACKAGE_NAME = "AppleInc.iCloud_15.10.39.0_x64.msix"
 DLL_NAME = "CoreADI64.dll"
+STAGING = ".fetch-"
 
 CATALOG = (f"https://displaycatalog.mp.microsoft.com/v7.0/products/{PRODUCT_ID}"
            "?market=US&languages=en-US")
@@ -83,17 +95,63 @@ FE3_TLS = ssl.create_default_context(cafile=os.path.join(HERE, "microsoft-root-c
 # Nothing the Store sends is trusted before its digest is checked, so its size and time are
 # bounded first: a reply that is too big or too slow stops the fetch instead of filling memory,
 # the volume or the start-up. The catalog and SOAP replies are a few hundred KB; the package is
-# 337 MB.
+# about 350 MB.
+#
+# The deadline is end to end. A timer (SIGALRM) ends the fetch when it runs out, wherever it is
+# blocked, so a server that drips one byte at a time cannot hold it open; every socket read also
+# has its own timeout, and the read loops check the clock after each read. entrypoint.sh runs the
+# fetch under timeout(1) as well, which kills it if even the timer cannot fire (a stuck DNS
+# lookup).
+#
+# Redirects are refused. Nothing in the Store's protocol redirects, and urllib's default handler
+# reads each intermediate body whole before following it, outside any cap. A redirect stops the
+# fetch with its body unread.
 MAX_REPLY = 8 << 20
 MAX_PACKAGE = 400 << 20
-DEADLINE = time.monotonic() + 30 * 60
+FETCH_SECONDS = 30 * 60
+DEADLINE = time.monotonic() + FETCH_SECONDS
+READ = 1 << 16
+
+
+def out_of_time(*_) -> None:
+    die("the Store fetch took longer than 30 minutes; nothing was installed")
+
+
+def arm_deadline() -> None:
+    signal.signal(signal.SIGALRM, out_of_time)
+    signal.setitimer(signal.ITIMER_REAL, max(DEADLINE - time.monotonic(), 0.001))
 
 
 def remaining(cap: float) -> float:
     left = DEADLINE - time.monotonic()
     if left <= 0:
-        die("the Store fetch took longer than 30 minutes; nothing was installed")
+        out_of_time()
     return min(cap, left)
+
+
+class RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        fp.close()
+        die(f"the Store redirected {req.full_url} ({code}); nothing was installed")
+
+
+def opener(tls=None) -> urllib.request.OpenerDirector:
+    handlers = [RefuseRedirect()]
+    if tls is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=tls))
+    return urllib.request.build_opener(*handlers)
+
+
+def bounded(resp, cap: int, timeout: float, sink) -> int:
+    """Pass resp's body to sink as it arrives; stop past cap bytes or past the deadline."""
+    total = 0
+    while chunk := resp.read1(READ):
+        total += len(chunk)
+        if total > cap:
+            return total
+        remaining(timeout)
+        sink(chunk)
+    return total
 
 
 def request(url: str, *, body: str | None = None, tls=SYSTEM_TLS, timeout: int = 60) -> bytes:
@@ -102,12 +160,12 @@ def request(url: str, *, body: str | None = None, tls=SYSTEM_TLS, timeout: int =
         headers["Content-Type"] = "application/soap+xml; charset=utf-8"
     req = urllib.request.Request(url, data=body.encode() if body is not None else None,
                                  headers=headers)
-    with urllib.request.urlopen(req, timeout=remaining(timeout), context=tls) as resp:
-        data = resp.read(MAX_REPLY + 1)
-        remaining(timeout)
-    if len(data) > MAX_REPLY:
+    parts = []
+    with opener(tls).open(req, timeout=remaining(timeout)) as resp:
+        total = bounded(resp, MAX_REPLY, timeout, parts.append)
+    if total > MAX_REPLY:
         die(f"a Store reply was larger than {MAX_REPLY} bytes; nothing was installed")
-    return data
+    return b"".join(parts)
 
 
 def soap(action: str, to: str, body: str) -> ET.Element:
@@ -144,8 +202,29 @@ def cookie() -> str:
     die("the Store's delivery service gave no cookie")
 
 
-def update_identity(encrypted: str, category: str) -> tuple[str, str]:
-    """The update id and revision of exactly MONIKER within the product's category."""
+def package_name(moniker: str) -> str:
+    return moniker.split("__")[0] + ".msix"
+
+
+def update_identity(encrypted: str, category: str) -> tuple[str, str, str]:
+    """The moniker, update id and revision of the newest pinned package the Store offers.
+
+    The Store's servers do not all list the same versions while a new iCloud rolls out, so a
+    sync without any pinned package is retried a few times before the fetch gives up."""
+    for attempt in range(SYNC_TRIES):
+        offered = sync(encrypted, category)
+        for moniker in PACKAGES:
+            if moniker in offered:
+                return (moniker, *offered[moniker])
+        if attempt + 1 < SYNC_TRIES:
+            pause(remaining(5))
+    die(f"the Store offers none of {', '.join(PACKAGES)} (it lists "
+        f"{', '.join(sorted(offered)) or 'nothing'}); a newer iCloud needs its digests "
+        "re-recorded (docs/anisette-provenance.md)")
+
+
+def sync(encrypted: str, category: str) -> dict:
+    """Moniker -> (update id, revision) for every package in the product's category."""
     root = soap("SyncUpdates", FE3, f"""<SyncUpdates xmlns="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService">
 <cookie><Expiration>2045-03-11T02:02:48Z</Expiration><EncryptedData>{encrypted}</EncryptedData></cookie><parameters>
 <ExpressQuery>false</ExpressQuery><InstalledNonLeafUpdateIDs>{"".join(f"<int>{i}</int>" for i in INSTALLED)}</InstalledNonLeafUpdateIDs>
@@ -157,47 +236,48 @@ def update_identity(encrypted: str, category: str) -> tuple[str, str]:
 <Locales><string>en-US</string><string>en</string></Locales></ExtendedUpdateInfoParameters><ClientPreferredLanguages><string>en-US</string></ClientPreferredLanguages>
 <ProductsParameters><SyncCurrentVersionOnly>false</SyncCurrentVersionOnly><DeviceAttributes>{DEVICE}</DeviceAttributes>
 <CallerAttributes>Interactive=1;IsSeeker=0;</CallerAttributes><Products/></ProductsParameters></parameters></SyncUpdates>""")
+    offered = {}
     for info in root.iter(WU_NS + "UpdateInfo"):
         xml = info.find(WU_NS + "Xml")
         if xml is None or not xml.text:
             continue
         inner = ET.fromstring("<r>" + xml.text + "</r>")
         identity = inner.find("UpdateIdentity")
-        monikers = {e.get("PackageMoniker") for e in inner.iter("AppxMetadata")}
-        if identity is not None and MONIKER in monikers and inner.find(".//SecuredFragment") is not None:
-            return identity.get("UpdateID"), identity.get("RevisionNumber")
-    die(f"the Store no longer offers {MONIKER}; a newer iCloud needs its digests re-recorded "
-        "(docs/anisette-provenance.md)")
+        if identity is None or inner.find(".//SecuredFragment") is None:
+            continue
+        for e in inner.iter("AppxMetadata"):
+            if (e.get("PackageMoniker") or "").startswith("AppleInc.iCloud_"):
+                offered[e.get("PackageMoniker")] = (identity.get("UpdateID"),
+                                                    identity.get("RevisionNumber"))
+    return offered
 
 
-def package_url(update: str, revision: str) -> str:
+def package_url(update: str, revision: str, sha1: str) -> str:
     root = soap("GetExtendedUpdateInfo2", FE3_SECURED, f"""<GetExtendedUpdateInfo2 xmlns="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService">
 <updateIDs><UpdateIdentity><UpdateID>{update}</UpdateID><RevisionNumber>{revision}</RevisionNumber></UpdateIdentity></updateIDs>
 <infoTypes><XmlUpdateFragmentType>FileUrl</XmlUpdateFragmentType></infoTypes><deviceAttributes>{DEVICE}</deviceAttributes></GetExtendedUpdateInfo2>""")
     for location in root.iter(WU_NS + "FileLocation"):
-        if location.findtext(WU_NS + "FileDigest") == PACKAGE_SHA1_B64:
+        if location.findtext(WU_NS + "FileDigest") == sha1:
             url = location.findtext(WU_NS + "Url") or ""
             if url.startswith(("http://", "https://")) and ".delivery.mp.microsoft.com/" in url:
                 return url
-    die(f"the Store gave no download for {MONIKER} with SHA-1 {PACKAGE_SHA1_B64}")
+    die(f"the Store gave no download with SHA-1 {sha1}")
 
 
 def download(url: str, path: str) -> tuple[str, str]:
     sha1, sha256 = hashlib.sha1(), hashlib.sha256()
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    total = 0
-    with urllib.request.urlopen(req, timeout=remaining(120)) as resp, open(path, "wb") as out:
+    with opener().open(req, timeout=remaining(120)) as resp, open(path, "wb") as out:
         length = resp.headers.get("Content-Length")
         if length and length.isdigit() and int(length) > MAX_PACKAGE:
             die(f"the Store offers {length} bytes, more than {MAX_PACKAGE}; nothing was installed")
-        while chunk := resp.read(1 << 20):
-            total += len(chunk)
-            if total > MAX_PACKAGE:
-                die(f"the download passed {MAX_PACKAGE} bytes; nothing was installed")
-            remaining(120)
+
+        def sink(chunk: bytes) -> None:
             sha1.update(chunk)
             sha256.update(chunk)
             out.write(chunk)
+        if bounded(resp, MAX_PACKAGE, 120, sink) > MAX_PACKAGE:
+            die(f"the download passed {MAX_PACKAGE} bytes; nothing was installed")
     return base64.b64encode(sha1.digest()).decode(), sha256.hexdigest()
 
 
@@ -205,15 +285,21 @@ def main() -> None:
     if len(sys.argv) != 2:
         die("usage: fetch-coreadi.py OUTPUT_DIR")
     out_dir = sys.argv[1]
+    arm_deadline()
+    # A fetch that timeout(1) killed leaves its staging directory behind; clear it.
+    for name in os.listdir(out_dir):
+        if name.startswith(STAGING):
+            shutil.rmtree(os.path.join(out_dir, name), ignore_errors=True)
     pinned = digests()
-    print(f"fetch-coreadi: asking the Microsoft Store for {MONIKER}", file=sys.stderr)
-    update, revision = update_identity(cookie(), category_id())
-    url = package_url(update, revision)
-    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
-        package = os.path.join(tmp, PACKAGE_NAME)
-        print("fetch-coreadi: downloading the package (337 MB)", file=sys.stderr)
+    print("fetch-coreadi: asking the Microsoft Store for iCloud for Windows", file=sys.stderr)
+    moniker, update, revision = update_identity(cookie(), category_id())
+    name, sha1_pinned = package_name(moniker), PACKAGES[moniker]
+    url = package_url(update, revision, sha1_pinned)
+    with tempfile.TemporaryDirectory(prefix=STAGING, dir=out_dir) as tmp:
+        package = os.path.join(tmp, name)
+        print(f"fetch-coreadi: downloading {moniker} (about 350 MB)", file=sys.stderr)
         sha1, sha256 = download(url, package)
-        if sha1 != PACKAGE_SHA1_B64 or sha256 != pinned[PACKAGE_NAME]:
+        if sha1 != sha1_pinned or sha256 != pinned[name]:
             die(f"the package does not match coreadi.sha256 (sha256 {sha256}); nothing was installed")
         with zipfile.ZipFile(package) as z, z.open(MEMBER) as src:
             data = src.read()
@@ -225,6 +311,7 @@ def main() -> None:
             f.write(data)
         os.chmod(staged, 0o444)
         os.replace(staged, os.path.join(out_dir, DLL_NAME))
+    signal.setitimer(signal.ITIMER_REAL, 0)
     print(f"fetch-coreadi: installed {DLL_NAME} (sha256 {pinned[DLL_NAME]})", file=sys.stderr)
 
 
