@@ -11,6 +11,7 @@ Run: .venv/bin/python -m unittest tests.test_webauth
 import base64
 import contextlib
 import hashlib
+import io
 import os
 import re
 import subprocess
@@ -576,11 +577,90 @@ class AnisetteProvenanceTest(unittest.TestCase):
         self.assertRegex(doc, r"(?i)url .{0,40}(expires|not pinned)",
                          "the doc does not say the download URL itself is not pinned")
 
+    def test_the_image_does_not_claim_a_licence_apple_crates_has_not_declared(self):
+        """apple-crates has no licence file at the pinned revision; its author has said MPL but
+        not which version. The image must not state MPL-2.0 as fact."""
+        cf = self._read("anisette", "Containerfile")
+        self.assertNotIn("MPL-2.0", cf)
+        self.assertIn('org.opencontainers.image.licenses="MIT AND LicenseRef-apple-crates-undeclared"', cf)
+        doc = self._read("docs", "anisette-provenance.md")
+        self.assertNotIn("MPL-2.0", doc)
+        self.assertRegex(doc, r"(?i)no licen[cs]e file")
+
+    # --- every distribution package is pinned by hash ----------------------------
+
+    def test_no_package_is_installed_from_a_moving_repository(self):
+        cf = self._read("anisette", "Containerfile")
+        self.assertNotRegex(cf, r"\b(micro)?dnf\b[^\n]*install", "the runtime installs from Fedora's repositories")
+        for m in re.finditer(r"apt-get install[^\n]*", cf):
+            self.assertRegex(m.group(0), r"--download-only|--no-download",
+                             f"apt installs without the lock check: {m.group(0)}")
+        self.assertLess(cf.index("--download-only"), cf.index("sha256sum -c --strict --quiet /tmp/debs.sha256"))
+        self.assertLess(cf.index("sha256sum -c --strict --quiet /tmp/debs.sha256"), cf.index("--no-download"))
+        self.assertIn("cmp /tmp/debs.got /tmp/debs.want", cf, "extra or missing .debs would go unnoticed")
+        self.assertIn("! grep -q deb.debian.org /etc/apt/sources.list.d/debian.sources", cf)
+
+    def test_the_debian_snapshot_is_frozen(self):
+        cf = self._read("anisette", "Containerfile")
+        snap = re.search(r"^ARG DEBIAN_SNAPSHOT=(\d{8}T\d{6}Z)$", cf, re.M)
+        self.assertIsNotNone(snap)
+        self.assertIn("http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}", cf)
+        self.assertIn("http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}", cf)
+        lock = self._read("anisette", "builder-debs.lock")
+        self.assertIn(snap.group(1), lock, "the lock was made from another snapshot")
+        rows = [l for l in lock.splitlines() if l and not l.startswith("#")]
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertRegex(row, r"^[0-9a-f]{64}  [A-Za-z0-9.+~_%:-]+\.deb$")
+
+    def test_every_rpm_is_hash_pinned_and_signature_checked(self):
+        cf = self._read("anisette", "Containerfile")
+        key = re.search(r"^ARG FEDORA_KEY_ID=([0-9a-f]{8})$", cf, re.M).group(1)
+        rows = [l for l in self._read("anisette", "runtime-rpms.lock").splitlines()
+                if l and not l.startswith("#")]
+        self.assertGreater(len(rows), 100)
+        for row in rows:
+            self.assertRegex(row, r"^[0-9a-f]{64}  https://kojipkgs\.fedoraproject\.org/packages/"
+                             r"[^/\s]+/[^/\s]+/[^/\s]+/data/signed/" + key + r"/[a-z0-9_]+/[^/\s]+\.rpm$")
+        self.assertFalse(any("/openh264-" in r for r in rows), "Koji does not serve openh264")
+        self.assertIn("sha256sum -c --strict --quiet /tmp/rpms.sha256", cf)
+        self.assertIn("rpmkeys --checksig --define '_pkgverify_level all' *.rpm", cf)
+        self.assertIn("! grep -v ': digests signatures OK$' /tmp/rpms.sig", cf)
+        self.assertIn('-o "${url##*/}" "$url" || exit 1', cf, "a failed download is not fatal")
+        self.assertLess(cf.index("rpmkeys --checksig"), cf.index("rpm -Uvh"))
+
+    def test_the_pin_tool_refuses_a_redirect(self):
+        """Koji answers a build it may not serve with a redirect to a web page; pinning that
+        page's hash would make the lock meaningless."""
+        import http.server
+        import importlib.util
+        import threading
+
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:1/page")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Redirect)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "pin_tool", os.path.join(self.ROOT, "tools", "pin-anisette-packages.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            with self.assertRaises(SystemExit):
+                mod.sha256_url(f"http://127.0.0.1:{srv.server_port}/x.rpm")
+        finally:
+            srv.shutdown()
+
     # --- the image tag names Pear's recipe ---------------------------------------
 
     RECIPE_FILES = ("Containerfile", "entrypoint.sh", "fetch-coreadi.py", "coreadi.sha256",
-                    "microsoft-root-ca-2011.pem", "loader/Cargo.toml", "loader/Cargo.lock",
-                    "loader/src/main.rs")
+                    "microsoft-root-ca-2011.pem", "builder-debs.lock", "runtime-rpms.lock",
+                    "loader/Cargo.toml", "loader/Cargo.lock", "loader/src/main.rs")
 
     def _recipe_id(self):
         """What anisette/recipe-id.sh prints: sha256 of the sha256sum lines, first 12 digits."""
@@ -775,6 +855,68 @@ class AnisetteProvenanceTest(unittest.TestCase):
         code, files = self._run_fetch(b"TAMPERED")
         self.assertNotEqual(0, code)
         self.assertEqual([], files, "a DLL that does not match was installed")
+
+    def _serve(self, body: bytes, length=None, chunked_delay=0.0):
+        import http.server
+        import threading
+        import time as _time
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                if length is not False:
+                    self.send_header("Content-Length", str(len(body) if length is None else length))
+                self.end_headers()
+                for i in range(0, len(body), 1 << 16):
+                    try:
+                        self.wfile.write(body[i:i + (1 << 16)])
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                    if chunked_delay:
+                        _time.sleep(chunked_delay)
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_port}/"
+
+    def _expect_die(self, fn, *args):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                fn(*args)
+        return err.getvalue()
+
+    def test_an_oversized_store_reply_is_refused(self):
+        fetch = self._fetcher()
+        fetch.MAX_REPLY = 1000
+        url = self._serve(b"x" * 5000)
+        self.assertIn("larger than", self._expect_die(fetch.request, url))
+        self.assertEqual(b"x" * 900, fetch.request(self._serve(b"x" * 900)))
+
+    def test_an_oversized_package_is_refused_while_downloading(self):
+        """Content-Length can lie or be absent, so the running total is what counts."""
+        fetch = self._fetcher()
+        fetch.MAX_PACKAGE = 200_000
+        url = self._serve(b"p" * 600_000, length=100_000 + 500_000)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "pkg")
+            self.assertIn("more than", self._expect_die(fetch.download, url, out))
+            fetch.MAX_PACKAGE = 300_000
+            url2 = self._serve(b"p" * 600_000, length=False)  # no header: read until close
+            self.assertIn("passed", self._expect_die(fetch.download, url2, out))
+            self.assertLessEqual(os.path.getsize(out), 300_000 + (1 << 20))
+
+    def test_the_whole_fetch_has_a_deadline(self):
+        import time as _time
+        fetch = self._fetcher()
+        fetch.DEADLINE = _time.monotonic() - 1
+        self.assertIn("longer than", self._expect_die(fetch.request, self._serve(b"ok")))
+        fetch.DEADLINE = _time.monotonic() + 0.5
+        url = self._serve(b"p" * (1 << 21), chunked_delay=0.1)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("longer than", self._expect_die(fetch.download, url, os.path.join(tmp, "p")))
 
     def test_the_store_host_trusts_only_microsofts_root(self):
         body = self._read("anisette", "fetch-coreadi.py")

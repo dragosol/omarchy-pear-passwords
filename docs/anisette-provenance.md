@@ -55,9 +55,12 @@ hashed into that device id.
     repository  https://tangled.org/dadoum.zone/apple-crates
     commit      b6e2ac2e5eb971fed221e298a043d6a61402645b
     date        2026-10-27
-    license     MPL (stated by the author on anisette-v3-server#61, 2026-11-13,
-                replacing the LGPL-2.1-or-later he named first; the version and the
-                license file are to follow in the repository)
+    license     not declared in the repository: there is no license file at this
+                commit. The author has said on anisette-v3-server#61 (2026-11-12) that
+                apple-crates will be under MPL, replacing the LGPL-2.1-or-later he named
+                first, without naming an MPL version, and that the license file will come
+                with a later update. Until it does, Pear does not state a version: the
+                image's license label says `MIT AND LicenseRef-apple-crates-undeclared`.
 
 `anisette/Containerfile` builds against that commit and nothing else. It fetches
 the commit by its full 40-character SHA and aborts if `git rev-parse HEAD` does
@@ -77,11 +80,38 @@ into the image. Both are also labels on the image:
 Build it with `anisette/build.sh`. `install.sh` does this for you if no image
 with that revision and recipe exists, and then restarts the unit so it runs the
 new image. Nothing is pulled from a registry except the two base images, which
-are pinned by digest.
+are pinned by digest, and every distribution package either stage installs is pinned
+by its SHA-256 (below).
+
+### Distribution packages
+
+Both stages install packages from Debian and Fedora, and a package set that moves under the same
+recipe would change what the image runs. So neither stage installs from a live repository:
+
+- **Build stage (Debian).** apt is pointed at [snapshot.debian.org](https://snapshot.debian.org)
+  at `DEBIAN_SNAPSHOT` (`20261104T212339Z`, the date the pinned Rust image itself was made
+  from), a frozen archive whose Release files Debian signed. It only downloads first. The build
+  then refuses to install unless the set of `.deb` files is exactly the one in
+  `anisette/builder-debs.lock`, file for file, and each matches its SHA-256 there. These are
+  `git`, `ca-certificates` and the MinGW cross compiler, plus their dependencies.
+- **Runtime stage (Fedora).** `anisette/runtime-rpms.lock` lists the full closure of `wine-core
+  wine-common python3 ca-certificates shadow-utils` over the digest-pinned base image (305
+  packages). Each is a Fedora-signed copy on `kojipkgs.fedoraproject.org`, Fedora's build
+  archive, which keeps every build. The build downloads exactly those files, refuses any whose
+  SHA-256 differs, and refuses any not signed by the Fedora 44 key that is already in the base
+  image (`rpmkeys --checksig` with `_pkgverify_level all`). Only then does it install exactly
+  that set with `rpm`, so a missing dependency fails the build instead of being fetched.
+  `openh264`, Cisco's binary, is excluded (Fedora may not serve it from Koji); Fedora's
+  `noopenh264` stub takes its place, and the loader never decodes video.
+
+Both lock files are part of the recipe id, so a re-pin produces a new image tag.
+`tools/pin-anisette-packages.py` regenerates them from the values in the Containerfile, and
+re-pinning is released as a reviewed change like any other.
 
 The loader (Pear's code, MIT) uses apple-crates' files unmodified and is built on
-this machine, never distributed as a binary; the MPL's file-level terms are met
-by apple-crates' source being fetched from its own repository at the pinned commit.
+this machine, never distributed as a binary. Pear's repository contains none of
+apple-crates' files: the source is fetched from its own repository at the pinned
+commit, so whichever license it ends up declaring travels with it.
 
 ### Provisioning's TLS to Apple
 
@@ -114,6 +144,11 @@ the Store lists for it, downloads it, and refuses it unless its SHA-256 matches;
 then it refuses the DLL inside unless that matches too. Only then is the DLL
 written to the volume. The other 335 MB are deleted.
 
+Nothing from the Store is trusted before its digest is checked, so the fetch is bounded first:
+each catalog and delivery-service reply is refused past 8 MiB, the package past 400 MiB
+(by its `Content-Length` and by the running total, whichever trips first), and the whole fetch
+stops after 30 minutes. A refused fetch installs nothing.
+
 The Store's delivery host chains to Microsoft Root Certificate Authority 2011,
 which most Linux CA bundles leave out, so that one root
 (`anisette/microsoft-root-ca-2011.pem`, SHA-256
@@ -144,13 +179,15 @@ it, and release that as a reviewed change.
 | Rust dependencies | Pinned with checksums by `Cargo.lock`, built `--locked` |
 | Provisioning TLS to Apple | Verified against system roots plus Apple Root CA |
 | Base images | Pinned by digest |
-| Fedora / Debian packages inside them | Not pinned, resolved at build time |
-| Build reproducibility | Not bit-reproducible; the revision and recipe labels are the pin |
+| Debian packages (build stage) | Frozen snapshot, exact `.deb` set and SHA-256 per file in `builder-debs.lock` |
+| Fedora packages (runtime) | Exact RPM set and SHA-256 per file in `runtime-rpms.lock`, each signature-checked against Fedora 44's key |
+| Build reproducibility | Every input is pinned by hash, but the image is not bit-reproducible (file times, layer metadata); the revision and recipe labels name it |
 | apple-crates history | Trusted, not independently verified; commits not signature-checked |
-| apple-crates license | MPL per its author; no license file or version at the pinned commit |
+| apple-crates license | Not declared at the pinned commit (no license file); the author has said MPL, version unstated |
 | DLL origin | The Microsoft Store's iCloud for Windows package, Apple Inc. |
 | Store delivery TLS | Microsoft Root Certificate Authority 2011 only |
 | Package and DLL bytes | Pinned by SHA-256 in `coreadi.sha256`, enforced before the DLL is written and on every start |
+| Store fetch size and time | Replies capped at 8 MiB, the package at 400 MiB, the whole fetch at 30 minutes |
 | Download URL | Not pinned; it expires within hours. Only what it serves is checked |
 | Package signature | The MSIX's own signature is not verified; the digests stand in for it |
 | What the DLL does | Closed source and unaudited; pinning names the bytes, not their behaviour |

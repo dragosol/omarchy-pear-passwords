@@ -118,7 +118,7 @@ one command for you to run with sudo:
 
 <!-- pinned: tools/gen-sha256sums.sh keeps the hash below equal to sha256(SHA256SUMS) -->
 ```sh
-sudo sh -c 'set -eu; h=$(getent passwd "${SUDO_USER:?run this with sudo}" | cut -d: -f6); s=$(mktemp -d /root/pear-stage.XXXXXX); trap "rm -rf \"$s\"" EXIT; cp -rT --no-preserve=all "$h/.cache/pear-passwords/stage" "$s"; cd "$s"; echo "cf2cc44f01faa50fccdeca89afe489d092ce08fb2b8c21c440aeb7125671257a  SHA256SUMS" | sha256sum -c --strict --quiet; sha256sum -c --strict --quiet SHA256SUMS; sh ./system/install-root.sh "$s"'
+sudo sh -c 'set -eu; h=$(getent passwd "${SUDO_USER:?run this with sudo}" | cut -d: -f6); s=$(mktemp -d /root/pear-stage.XXXXXX); trap "rm -rf \"$s\"" EXIT; cp -rT --no-preserve=all "$h/.cache/pear-passwords/stage" "$s"; cd "$s"; echo "eb3578aa5d3a44e8c559e6cc6b7765a9848252b85797bf3f7c58705c37af2cd5  SHA256SUMS" | sha256sum -c --strict --quiet; sha256sum -c --strict --quiet SHA256SUMS; sh ./system/install-root.sh "$s"'
 ```
 
 The command copies the stage into a fresh directory only root can write, checks that its
@@ -531,7 +531,7 @@ the design and the gates still to be verified in a VM).
   not Pear's to redistribute: it is taken from the Microsoft Store package on first start and
   checked, package and DLL, against the digests in `anisette/coreadi.sha256` before it may be
   loaded. [docs/anisette-provenance.md](docs/anisette-provenance.md) sets out the chain,
-  including what stays unverified (the base images' packages are not pinned).
+  including what stays unverified. Every distribution package in the image is pinned by hash.
   <!-- tests: test_webauth.py::AnisetteProvenanceTest -->
 
 Python zeroization is best effort, and a revealed value in the window cannot be wiped from
@@ -582,7 +582,7 @@ fails until both are current.
 The backend builds on the original Linux iCloud sync backend by
 [Sankarsh Makam](https://github.com/Sank6) (MIT). Anisette data comes from Apple's Windows ADI,
 loaded with Dadoum's [apple-crates](https://tangled.org/dadoum.zone/apple-crates)
-(MPL, per its author), built from source as described in
+(no license file yet; its author has said it will be MPL), built from source as described in
 [docs/anisette-provenance.md](docs/anisette-provenance.md). Thanks to Dadoum for pointing the
 way to loading `CoreADI64.dll` directly.
 

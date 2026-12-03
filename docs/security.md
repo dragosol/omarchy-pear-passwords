@@ -432,9 +432,9 @@ Each of these was considered and rejected because it leaves a hole:
 
 ## 11. Open items
 
-- The anisette base images' packages (`apt-get` in the build stage, `microdnf` at runtime) are
-  resolved at build time and not pinned
-  ([anisette-provenance.md](anisette-provenance.md)).
+- apple-crates declares no license at the pinned commit; its author has said MPL without a
+  version ([anisette-provenance.md](anisette-provenance.md)). 2.1.1 pinned the anisette image's
+  distribution packages by hash, which closes the earlier open item about them.
 - Gates G6 (screen lock) and the parts of G3/G5 that need real Hyprland and the Omarchy
   polkit agent have not run (section 8).
 - Python cannot reliably zero memory; QML strings cannot be zeroed at all. A revealed value is

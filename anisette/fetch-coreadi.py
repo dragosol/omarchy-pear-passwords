@@ -80,14 +80,34 @@ SYSTEM_TLS = ssl.create_default_context()
 FE3_TLS = ssl.create_default_context(cafile=os.path.join(HERE, "microsoft-root-ca-2011.pem"))
 
 
+# Nothing the Store sends is trusted before its digest is checked, so its size and time are
+# bounded first: a reply that is too big or too slow stops the fetch instead of filling memory,
+# the volume or the start-up. The catalog and SOAP replies are a few hundred KB; the package is
+# 337 MB.
+MAX_REPLY = 8 << 20
+MAX_PACKAGE = 400 << 20
+DEADLINE = time.monotonic() + 30 * 60
+
+
+def remaining(cap: float) -> float:
+    left = DEADLINE - time.monotonic()
+    if left <= 0:
+        die("the Store fetch took longer than 30 minutes; nothing was installed")
+    return min(cap, left)
+
+
 def request(url: str, *, body: str | None = None, tls=SYSTEM_TLS, timeout: int = 60) -> bytes:
     headers = {"User-Agent": UA}
     if body is not None:
         headers["Content-Type"] = "application/soap+xml; charset=utf-8"
     req = urllib.request.Request(url, data=body.encode() if body is not None else None,
                                  headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout, context=tls) as resp:
-        return resp.read()
+    with urllib.request.urlopen(req, timeout=remaining(timeout), context=tls) as resp:
+        data = resp.read(MAX_REPLY + 1)
+        remaining(timeout)
+    if len(data) > MAX_REPLY:
+        die(f"a Store reply was larger than {MAX_REPLY} bytes; nothing was installed")
+    return data
 
 
 def soap(action: str, to: str, body: str) -> ET.Element:
@@ -165,8 +185,16 @@ def package_url(update: str, revision: str) -> str:
 def download(url: str, path: str) -> tuple[str, str]:
     sha1, sha256 = hashlib.sha1(), hashlib.sha256()
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=120) as resp, open(path, "wb") as out:
+    total = 0
+    with urllib.request.urlopen(req, timeout=remaining(120)) as resp, open(path, "wb") as out:
+        length = resp.headers.get("Content-Length")
+        if length and length.isdigit() and int(length) > MAX_PACKAGE:
+            die(f"the Store offers {length} bytes, more than {MAX_PACKAGE}; nothing was installed")
         while chunk := resp.read(1 << 20):
+            total += len(chunk)
+            if total > MAX_PACKAGE:
+                die(f"the download passed {MAX_PACKAGE} bytes; nothing was installed")
+            remaining(120)
             sha1.update(chunk)
             sha256.update(chunk)
             out.write(chunk)

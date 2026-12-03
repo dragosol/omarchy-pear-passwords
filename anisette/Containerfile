@@ -17,8 +17,23 @@ ARG RUST_BUILDER=docker.io/library/rust:1-slim-trixie@sha256:f6c4a35d21dbb3c89d7
 # "Invalid parameter" before any connection is made.
 ARG RUNTIME=registry.fedoraproject.org/fedora-minimal:44@sha256:964ca942f6e28c5229eb81078f2d2e3ee0aa644871fb9b054507d26c1e569a77
 
-# apple-crates (MPL, per its author), the one revision the loader is built against. Full
-# 40-character commit SHA only: a branch or a tag could move under the same name.
+# Every distribution package either stage installs is pinned by sha256 in a lock file
+# (builder-debs.lock, runtime-rpms.lock), written by tools/pin-anisette-packages.py from the
+# values below, and the build refuses a package set that differs from it in any way. The Debian
+# packages come from snapshot.debian.org at the date the builder image itself was made from: a
+# frozen archive, signed by Debian. The Fedora packages are Fedora-signed copies from Koji, which
+# keeps every build, and their signatures are checked against Fedora 44's key from the pinned base.
+ARG DEBIAN_SNAPSHOT=20261104T212339Z
+ARG BUILDER_PACKAGES="ca-certificates git gcc-mingw-w64-x86-64"
+ARG RUNTIME_PACKAGES="wine-core wine-common python3 ca-certificates shadow-utils"
+ARG FEDORA_KEY_ID=6d9f90a6
+# openh264 is Cisco's binary, which Fedora may not serve from Koji; Fedora's own noopenh264 stub
+# satisfies the one library (libheif) that links it, and the loader never decodes video.
+ARG RUNTIME_EXCLUDE=openh264
+
+# apple-crates, the one revision the loader is built against. It has no license file at this
+# revision (its author has said MPL, version unstated), so the license label below does not
+# name one. Full 40-character commit SHA only: a branch or a tag could move under the same name.
 ARG APPLE_CRATES_REV=b6e2ac2e5eb971fed221e298a043d6a61402645b
 ARG APPLE_CRATES_REPO=https://tangled.org/dadoum.zone/apple-crates
 # A short hash of Pear's own files in this directory (recipe-id.sh), recorded as a label and in
@@ -28,11 +43,30 @@ ARG PEAR_RECIPE=unset
 FROM ${RUST_BUILDER} AS builder
 ARG APPLE_CRATES_REV
 ARG APPLE_CRATES_REPO
+ARG DEBIAN_SNAPSHOT
+ARG BUILDER_PACKAGES
 
-RUN apt-get update \
- && apt-get install --no-install-recommends -y ca-certificates git gcc-mingw-w64-x86-64 \
+# apt resolves against the frozen snapshot only, downloads, and installs nothing until the set it
+# downloaded is exactly the lock's, file for file and hash for hash. (Check-Valid-Until is off
+# because a snapshot's Release files are past their expiry date by design; their signatures are
+# still checked.) rustup verifies the Windows target against Rust 1.99.1's own dist manifest.
+COPY builder-debs.lock /tmp/builder-debs.lock
+RUN set -eu \
+ && sed -i -e "s|^URIs: http://deb.debian.org/debian-security$|URIs: http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}|" \
+           -e "s|^URIs: http://deb.debian.org/debian$|URIs: http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}|" \
+           /etc/apt/sources.list.d/debian.sources \
+ && ! grep -q deb.debian.org /etc/apt/sources.list.d/debian.sources \
+ && apt-get -o Acquire::Check-Valid-Until=false update -q \
+ && apt-get install --no-install-recommends -y --download-only ${BUILDER_PACKAGES} \
+ && cd /var/cache/apt/archives \
+ && grep -v '^#' /tmp/builder-debs.lock > /tmp/debs.sha256 \
+ && ls *.deb | sort > /tmp/debs.got \
+ && awk '{print $2}' /tmp/debs.sha256 | sort > /tmp/debs.want \
+ && cmp /tmp/debs.got /tmp/debs.want \
+ && sha256sum -c --strict --quiet /tmp/debs.sha256 \
+ && apt-get install --no-install-recommends -y --no-download ${BUILDER_PACKAGES} \
  && apt-get clean \
- && rm -rf /var/lib/apt/lists/* \
+ && rm -rf /var/lib/apt/lists/* /tmp/debs.* /tmp/builder-debs.lock \
  && rustup target add x86_64-pc-windows-gnu
 
 WORKDIR /src
@@ -63,8 +97,24 @@ ARG PEAR_RECIPE
 # copies into the prefix (without it that step retries a missing file forever); python3 and
 # ca-certificates are what fetch-coreadi.py downloads and checks the DLL with. Nothing else: no
 # wine-mono or Gecko, which the loader never uses, and no weak dependencies.
-RUN microdnf install -y --setopt=install_weak_deps=0 wine-core wine-common python3 ca-certificates shadow-utils \
- && microdnf clean all
+# The packages are the lock's and only the lock's: each is fetched over TLS from Koji, must match
+# its sha256, and must carry a valid signature by the Fedora 44 key already in the pinned base
+# image. rpm then installs exactly that set; a missing dependency fails the build instead of
+# being fetched from a repository.
+COPY runtime-rpms.lock /tmp/runtime-rpms.lock
+RUN set -eu \
+ && mkdir /tmp/rpms && cd /tmp/rpms \
+ && grep -v '^#' /tmp/runtime-rpms.lock | while read -r sum url; do \
+        case "$url" in https://kojipkgs.fedoraproject.org/packages/*.rpm) ;; *) echo "bad url $url"; exit 1;; esac; \
+        curl -fsS --proto =https --tlsv1.2 --retry 3 --max-filesize 314572800 -o "${url##*/}" "$url" || exit 1; \
+        printf '%s  %s\n' "$sum" "${url##*/}" >> /tmp/rpms.sha256; \
+    done \
+ && test "$(ls | wc -l)" -eq "$(wc -l < /tmp/rpms.sha256)" \
+ && sha256sum -c --strict --quiet /tmp/rpms.sha256 \
+ && rpmkeys --checksig --define '_pkgverify_level all' *.rpm > /tmp/rpms.sig \
+ && ! grep -v ': digests signatures OK$' /tmp/rpms.sig \
+ && rpm -Uvh --quiet --define '_pkgverify_level all' *.rpm \
+ && cd / && rm -rf /tmp/rpms /tmp/rpms.sha256 /tmp/rpms.sig /tmp/runtime-rpms.lock
 
 RUN useradd -m -s /usr/sbin/nologin pear \
  && mkdir -p /opt/pear /home/pear/data \
@@ -84,7 +134,7 @@ LABEL org.opencontainers.image.title="Pear Passwords anisette (Windows ADI)" \
       io.github.dragosol.pear-passwords.apple-crates.source="https://tangled.org/dadoum.zone/apple-crates" \
       io.github.dragosol.pear-passwords.apple-crates.revision="${APPLE_CRATES_REV}" \
       io.github.dragosol.pear-passwords.recipe="${PEAR_RECIPE}" \
-      org.opencontainers.image.licenses="MIT AND MPL-2.0" \
+      org.opencontainers.image.licenses="MIT AND LicenseRef-apple-crates-undeclared" \
       org.opencontainers.image.base.name="${RUNTIME}" \
       org.opencontainers.image.documentation="https://github.com/dragosol/omarchy-pear-passwords/blob/main/docs/anisette-provenance.md"
 
