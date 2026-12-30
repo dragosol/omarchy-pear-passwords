@@ -101,12 +101,29 @@ ARG PEAR_RECIPE
 # its sha256, and must carry a valid signature by the Fedora 44 key already in the pinned base
 # image. rpm then installs exactly that set; a missing dependency fails the build instead of
 # being fetched from a repository.
+# Koji deletes the signed copy of a build some time after a newer one replaces it, but keeps the
+# unsigned RPM and the signature header. When the signed copy is gone, it is put back together
+# from those: the 96-byte lead, the cached signature header, then everything after the unsigned
+# RPM's own signature header (16 + 16 * entries + data bytes, padded to 8). That is the same
+# file byte for byte, and it has to pass the same sha256 and signature checks.
 COPY runtime-rpms.lock /tmp/runtime-rpms.lock
 RUN set -eu \
+ && fetch() { curl -fsS --proto =https --tlsv1.2 --retry 3 --max-filesize 314572800 -o "$1" "$2"; } \
+ && resign() { \
+        build="${2%%/data/signed/*}"; signed="${2#*/data/signed/}"; \
+        fetch /tmp/unsigned.rpm "$build/${signed#*/}" || return 1; \
+        fetch /tmp/header.sig "$build/data/sigcache/$signed.sig" || return 1; \
+        out="$1"; set -- $(od -An -tu4 --endian=big -j104 -N8 /tmp/unsigned.rpm); \
+        len=$((16 + 16 * $1 + $2)); len=$(((len + 7) / 8 * 8)); \
+        { head -c 96 /tmp/unsigned.rpm && cat /tmp/header.sig && tail -c "+$((97 + len))" /tmp/unsigned.rpm; } > "$out" || return 1; \
+        rm -f /tmp/unsigned.rpm /tmp/header.sig; \
+    } \
  && mkdir /tmp/rpms && cd /tmp/rpms \
  && grep -v '^#' /tmp/runtime-rpms.lock | while read -r sum url; do \
         case "$url" in https://kojipkgs.fedoraproject.org/packages/*.rpm) ;; *) echo "bad url $url"; exit 1;; esac; \
-        curl -fsS --proto =https --tlsv1.2 --retry 3 --max-filesize 314572800 -o "${url##*/}" "$url" || exit 1; \
+        fetch "${url##*/}" "$url" 2>/dev/null \
+         || { echo "no signed copy of ${url##*/}, rebuilding it from Koji's signature cache"; resign "${url##*/}" "$url"; } \
+         || { echo "cannot fetch $url"; exit 1; }; \
         printf '%s  %s\n' "$sum" "${url##*/}" >> /tmp/rpms.sha256; \
     done \
  && test "$(ls | wc -l)" -eq "$(wc -l < /tmp/rpms.sha256)" \

@@ -9,8 +9,9 @@ which packages, and the build refuses anything else:
                                "sha256  file.deb"
   anisette/runtime-rpms.lock   the Fedora packages the runtime stage installs, the full closure
                                over the digest-pinned base image, as "sha256  url", each url a
-                               Fedora-signed copy on kojipkgs.fedoraproject.org (which keeps every
-                               build for good)
+                               Fedora-signed copy on kojipkgs.fedoraproject.org (Koji deletes
+                               these in time; the Containerfile then rebuilds the same
+                               file from the unsigned RPM and the cached signature)
 
 Run it only to move to newer packages, and release the result as a reviewed change. It reads
 the base images, the snapshot and the package names from anisette/Containerfile, so nothing

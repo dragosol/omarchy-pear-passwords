@@ -97,7 +97,9 @@ recipe would change what the image runs. So neither stage installs from a live r
 - **Runtime stage (Fedora).** `anisette/runtime-rpms.lock` lists the full closure of `wine-core
   wine-common python3 ca-certificates shadow-utils` over the digest-pinned base image (305
   packages). Each is a Fedora-signed copy on `kojipkgs.fedoraproject.org`, Fedora's build
-  archive, which keeps every build. The build downloads exactly those files, refuses any whose
+  archive. Koji eventually deletes the signed copy of a superseded build but keeps the unsigned
+  RPM and its signature header, so when a signed copy is gone the build puts the identical file
+  back together from those two. The build downloads exactly those files, refuses any whose
   SHA-256 differs, and refuses any not signed by the Fedora 44 key that is already in the base
   image (`rpmkeys --checksig` with `_pkgverify_level all`). Only then does it install exactly
   that set with `rpm`, so a missing dependency fails the build instead of being fetched.

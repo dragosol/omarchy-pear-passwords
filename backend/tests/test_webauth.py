@@ -627,7 +627,7 @@ class AnisetteProvenanceTest(unittest.TestCase):
         self.assertIn("sha256sum -c --strict --quiet /tmp/rpms.sha256", cf)
         self.assertIn("rpmkeys --checksig --define '_pkgverify_level all' *.rpm", cf)
         self.assertIn("! grep -v ': digests signatures OK$' /tmp/rpms.sig", cf)
-        self.assertIn('-o "${url##*/}" "$url" || exit 1', cf, "a failed download is not fatal")
+        self.assertIn('|| { echo "cannot fetch $url"; exit 1; }', cf, "a failed download is not fatal")
         self.assertLess(cf.index("rpmkeys --checksig"), cf.index("rpm -Uvh"))
 
     def test_the_pin_tool_refuses_a_redirect(self):
