@@ -1306,6 +1306,13 @@ ShellRoot {
         root.signinRid = root.send("signin", { mode: mode }, function (d) {
             root.signinRunning = false;
             root.signinNeed = "";
+            // An earlier try got as far as saving the session, then failed to join: carry on
+            // from it. Only ever login -> relogin, so this cannot loop.
+            if (d.error === "invalid" && d.field === "mode" && mode === "login") {
+                root.signedIn = true;
+                root.startSignin("relogin");
+                return;
+            }
             if (d.error === "cancelled") { root.signinOutcome = "cancelled"; root.signinOpen = false; return; }
             if (d.error) {
                 root.signinOutcome = "error";

@@ -376,6 +376,45 @@ def test_a_full_sign_in_joins_the_chosen_device_then_syncs(signin_env):
     assert store.device and set(store.device) == {"device_id", "serial", "local_user_uuid"}
 
 
+@pytest.mark.parametrize("age, expires_in, minted", [
+    (5, 295, 0),        # fresh: one password login for the whole sign-in
+    (5, None, 0),       # Apple gave no expiry: the age decides
+    (290, 10, 2),       # too old for the device list and for the recovery
+    (5, 10, 2),         # Apple says it is about to expire
+])
+def test_the_join_reuses_the_login_it_just_made(signin_env, monkeypatch, age, expires_in, minted):
+    import time
+    mint, mints, used = signin.mint_tokens, [], []
+
+    def with_pet(record, *a, **k):
+        mint(record, *a, **k)
+        now = time.time()
+        record.update({"pet": "FIRST", "logged_in_at": int(now - age),
+                       "pet_expiry": expires_in and int((now + expires_in) * 1000)})
+
+    monkeypatch.setattr(signin, "mint_tokens", with_pet)
+    monkeypatch.setattr(signin, "mint_pet", lambda *a, **k: mints.append(1) or "NEW")
+    monkeypatch.setattr(signin_env, "list_recoverable_bottles",
+                        lambda self, host, email, pet, **k: used.append(pet) or list(self.bottles))
+    fe = ScriptedFrontend({"apple_id": "a@example.com", "password": "pw", "device": 0,
+                           "join_confirm": True, "device_passcode": "123456"})
+    apple.login(_ctx(FakeStore(), fe))
+    assert len(mints) == minted and used == ["NEW" if minted else "FIRST"]
+
+
+def test_a_failed_join_leaves_the_window_offering_to_sign_in(signin_env, monkeypatch):
+    from icp.auth.gsa import GSAError
+
+    def refuse(self, *a, **k):
+        raise GSAError("refused", ec=-332000)
+
+    monkeypatch.setattr(signin_env, "list_recoverable_bottles", refuse)
+    store = FakeStore()
+    with pytest.raises(GSAError):
+        apple.login(_ctx(store, ScriptedFrontend({"apple_id": "a@example.com", "password": "pw"})))
+    assert store.session and store.sync_status["needs_login"] is True
+
+
 def test_relogin_keeps_the_peer_identity_and_skips_the_join(signin_env):
     fe = ScriptedFrontend({"apple_id": "alex@example.com", "password": "new"})
     store = FakeStore(session=JOINED, needs_login=True)

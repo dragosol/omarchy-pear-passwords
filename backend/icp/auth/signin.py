@@ -38,6 +38,24 @@ def mint_pet(device, anisette, username: str, password: str, *, twofa) -> str:
     return pet
 
 
+# A PET lives about 5 minutes. One younger than this is used again rather than replaced.
+PET_REUSE_S = 240
+
+
+def current_pet(record: dict, device, anisette, username: str, password: str, *, twofa) -> str:
+    """The PET `mint_tokens` just got, while it is still fresh; a newly minted one otherwise.
+
+    Each mint is a whole password login, and a repeat right after the first has been seen
+    refused (GrandSlam ec -332000, meaning unknown), so a sign-in makes only those it needs."""
+    now = time.time()
+    pet, expiry = record.get("pet"), record.get("pet_expiry")
+    age = now - (record.get("logged_in_at") or 0)
+    expired = isinstance(expiry, (int, float)) and expiry / 1000 - now < 30
+    if pet and 0 <= age < PET_REUSE_S and not expired:
+        return pet
+    return mint_pet(device, anisette, username, password, twofa=twofa)
+
+
 def refresh_webservices(s: dict, device, anisette) -> int | None:
     """Fetch account settings and cache the webservices URL map + cloudKitToken. Returns the
     endpoint count, or None when Apple listed none."""

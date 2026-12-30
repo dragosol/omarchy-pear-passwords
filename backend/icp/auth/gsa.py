@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import logging
 import plistlib as plist
+import time
 
 import requests
 import srp._pysrp as srp
@@ -40,6 +41,15 @@ class GSAError(AppleError):
         self.ec = ec
 
 
+EDGE_TRIES = 4
+
+
+def _edge_refused(resp) -> bool:
+    """Is this the 503 HTML page of Apple's edge, rather than an answer from GrandSlam?"""
+    return (getattr(resp, "status_code", None) == 503
+            and "html" in getattr(resp, "headers", {}).get("Content-Type", "").lower())
+
+
 class GSAClient:
     def __init__(self, device: Device, anisette: Anisette,
                  session: requests.Session | None = None):
@@ -66,7 +76,16 @@ class GSAClient:
         return cpd
 
     def _request_http(self, method: str, url: str, **kwargs) -> requests.Response:
-        resp = self.http.request(method, url, allow_redirects=False, **kwargs)
+        # Apple's edge serves only a few requests per connection to gsa.apple.com and answers
+        # the rest with a 503 HTML page, so every request gets its own connection. A new one
+        # is refused now and then too; that page comes from the edge, before GrandSlam has
+        # seen the request, so sending it again is safe.
+        for attempt in range(EDGE_TRIES):
+            resp = self.http.request(method, url, allow_redirects=False, **kwargs)
+            self.http.close()       # drops the pooled connection; the session stays usable
+            if not _edge_refused(resp) or attempt == EDGE_TRIES - 1:
+                break
+            time.sleep(1 + attempt)
         if 300 <= resp.status_code < 400:
             location = getattr(resp, "headers", {}).get("Location", "")
             raise GSAError(
@@ -86,6 +105,9 @@ class GSAClient:
         resp = self._request_http(
             "POST", const.GSA_ENDPOINT, headers=headers, data=plist.dumps(body), timeout=10,
         )
+        if _edge_refused(resp):
+            raise GSAError("Apple's sign-in server is refusing connections (HTTP 503). "
+                           "Try again in a few minutes.")
         return plist.loads(resp.content)["Response"]
 
     def authenticate(self, username: str, password: str) -> tuple[dict, dict]:

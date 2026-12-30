@@ -209,6 +209,10 @@ def _signin(ctx: "UserContext", prior: dict) -> None:
     if not signin.refresh_webservices(record, device, anisette):
         raise AppleError("signed in, but iCloud listed no service URLs - cannot join the keychain")
     session_store.save(ctx.store, record)
+    # Until the keychain has synced once this sign-in is unfinished: the latch keeps the window
+    # offering "Sign in" if the join below fails. _sync_with clears it.
+    ctx.store.set_sync_status(needs_login=True)
+    logger.info("sign-in: Apple accepted the login")
     ui.emit("out", f"Signed in as {username}.")
 
     _join_and_sync(ctx, record, device, anisette, username, password)
@@ -251,7 +255,8 @@ def _join_and_sync(ctx: "UserContext", s: dict, device, anisette, username: str,
     twofa = signin.twofa_prompt(ui)
     # A PET here only lists device metadata via GETRECORDS (non-destructive, spends no
     # attempt) so the person can see WHICH device each bottle belongs to before choosing.
-    list_pet = signin.mint_pet(device, anisette, username, password, twofa=twofa)
+    logger.info("sign-in: listing the devices to join from")
+    list_pet = signin.current_pet(s, device, anisette, username, password, twofa=twofa)
     found = client.list_recoverable_bottles(escrow_host, username, list_pet,
                                             warn=lambda m: ui.emit("warn", m))
     if not found:
@@ -271,9 +276,10 @@ def _join_and_sync(ctx: "UserContext", s: dict, device, anisette, username: str,
         ui.stage("not_joined")
         raise Cancelled("join declined - no escrow attempt spent")
 
-    # Mint a fresh PET right before the irreversible recovery so it can't expire during the
-    # selection/confirmation delay above.
-    pet = signin.mint_pet(device, anisette, username, password, twofa=twofa)
+    # The selection and confirmation above take time, so the PET is checked again right before
+    # the irreversible recovery and replaced if it is close to expiring.
+    logger.info("sign-in: device chosen and confirmed")
+    pet = signin.current_pet(s, device, anisette, username, password, twofa=twofa)
     passcode = ui.secret("Device passcode / iCloud Security Code for that device: ",
                          kind="device_passcode", detail=bottles.name(chosen)).encode()
     ui.stage("joining")

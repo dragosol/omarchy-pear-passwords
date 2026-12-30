@@ -139,6 +139,24 @@ class AuthenticatedTransportTests(unittest.TestCase):
         self.assertEqual(
             gsa_adapter.calls[0][0].headers["X-Apple-Identity-Token"], "DSID:TOKEN")
 
+    def test_the_503_page_of_apples_edge_is_retried_then_named(self):
+        from unittest import mock
+        adapter = _ResponseAdapter(status=503, headers={"Content-Type": "text/html"},
+                                   body=b"<html>503</html>")
+        client = GSAClient(object(), _Anisette(), session=self._session(adapter))
+        with mock.patch.object(gsa.time, "sleep"), \
+                mock.patch.object(client, "_cpd", return_value={}), \
+                self.assertRaisesRegex(GSAError, "HTTP 503"):
+            client._request({"o": "init"})
+        self.assertEqual(len(adapter.calls), gsa.EDGE_TRIES)
+
+    def test_an_answer_from_grandslam_is_never_sent_twice(self):
+        for status in (200, 401, 500, 503):
+            adapter = _ResponseAdapter(status=status, headers={"Content-Type": "text/x-xml-plist"})
+            client = GSAClient(object(), _Anisette(), session=self._session(adapter))
+            client._request_http("GET", "https://gsa.apple.com/auth", headers={}, timeout=1)
+            self.assertEqual(len(adapter.calls), 1)
+
     def test_secure_session_configures_injected_session(self):
         session = requests.Session()
         configured = secure_session(verify="/trusted-ca.pem", session=session)
